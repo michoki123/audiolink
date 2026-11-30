@@ -1,5 +1,5 @@
 """AudioLink PC: captura el audio del sistema (WASAPI loopback) y lo envia por UDP al celular.
- 
+
 Protocolo (UDP, puerto 51515):
   celular -> PC : b'HELLO {"rate":48000,"ch":2,"ms":10}'  (se repite cada 1 s = keepalive)
   celular -> PC : b'DISCOVER'  -> PC responde b'HERE <nombre>'
@@ -12,23 +12,23 @@ import struct
 import sys
 import threading
 import time
- 
+
 import numpy as np
- 
+
 PORT = 51515
 TIMEOUT = 5.0
 VALID_RATES = (8000, 16000, 24000, 32000, 44100, 48000)
- 
- 
+
+
 class Resampler:
     """Remuestreo lineal con estado (continuo entre bloques)."""
- 
+
     def __init__(self, in_rate, out_rate, ch):
         self.step = in_rate / out_rate
         self.buf = np.zeros((0, ch), dtype=np.float32)
         self.pos = 0.0
         self.ch = ch
- 
+
     def process(self, x):
         self.buf = np.concatenate([self.buf, x])
         n = len(self.buf)
@@ -44,8 +44,8 @@ class Resampler:
         self.buf = self.buf[drop:]
         self.pos = newpos - drop
         return out
- 
- 
+
+
 def list_loopbacks():
     import pyaudiowpatch as pyaudio
     pa = pyaudio.PyAudio()
@@ -53,8 +53,8 @@ def list_loopbacks():
         return [d["name"] for d in pa.get_loopback_device_info_generator()]
     finally:
         pa.terminate()
- 
- 
+
+
 class Server:
     def __init__(self):
         self.pa = None
@@ -69,7 +69,7 @@ class Server:
         self.src_ch = 2
         self.src_fmt = "int16"
         self.status = "Detenido"
- 
+
     # ---------- ciclo de vida ----------
     def start(self):
         import pyaudiowpatch as pyaudio
@@ -88,7 +88,7 @@ class Server:
         self.running = True
         self.status = f"Esperando al celular (puerto {PORT})"
         threading.Thread(target=self._net_loop, daemon=True).start()
- 
+
     def stop(self):
         self.running = False
         self._drop_client()
@@ -101,7 +101,7 @@ class Server:
         except Exception:
             pass
         self.status = "Detenido"
- 
+
     # ---------- captura ----------
     def _find_device(self):
         pa, pyaudio = self.pa, self.pyaudio
@@ -117,35 +117,69 @@ class Server:
                     return lb
             raise RuntimeError("No se encontro dispositivo loopback")
         return spk
- 
+
+    def _write_log(self, lines):
+        import os
+        import tempfile
+        base = os.path.dirname(sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__))
+        for folder in (base, tempfile.gettempdir()):
+            try:
+                path = os.path.join(folder, "audiolink_log.txt")
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write("\n".join(lines))
+                return path
+            except Exception:
+                continue
+        return "(no se pudo guardar el log)"
+
     def _open_stream(self):
         dev = self._find_device()
-        rate = int(dev["defaultSampleRate"])
+        dev_rate = int(dev["defaultSampleRate"])
         max_ch = int(dev["maxInputChannels"])
         pa = self.pyaudio
         formats = [("int16", pa.paInt16), ("float32", pa.paFloat32), ("int32", pa.paInt32)]
         chans = [max_ch] + ([2] if max_ch != 2 else [])
-        fpbs = [rate // 200, 0]  # ~5 ms, y "que elija el driver"
-        errors = []
-        for fpb in fpbs:
-            for ch in chans:
-                for name, fmt in formats:
-                    try:
-                        self.src_rate, self.src_ch, self.src_fmt = rate, ch, name
-                        self.stream = self.pa.open(
-                            format=fmt,
-                            channels=ch,
-                            rate=rate,
-                            frames_per_buffer=fpb,
-                            input=True,
-                            input_device_index=dev["index"],
-                            stream_callback=self._callback,
-                        )
-                        return
-                    except Exception as e:
-                        errors.append(f"{name}/{ch}ch/fpb{fpb}: {e}")
-        raise RuntimeError(f"{dev['name']} ({rate} Hz, {max_ch} ch) -> " + " | ".join(errors[:3]))
- 
+        rates = [dev_rate] + [r for r in (48000, 44100) if r != dev_rate]
+        auto_flag = getattr(pa, "paWinWasapiAutoConvert", None)
+        info_cls = getattr(pa, "PaWasapiStreamInfo", None)
+        flag_opts = [False] + ([True] if auto_flag is not None and info_cls is not None else [])
+        log = [f"Dispositivo: {dev['name']} | rate={dev_rate} | maxInputChannels={max_ch}"]
+        for auto in flag_opts:
+            for rate in rates:
+                for fpb in (rate // 200, 0):
+                    for ch in chans:
+                        for name, fmt in formats:
+                            kw = {}
+                            if auto:
+                                try:
+                                    kw["input_host_api_specific_stream_info"] = info_cls(flags=auto_flag)
+                                except Exception as e:
+                                    log.append(f"autoconvert no disponible: {e}")
+                                    continue
+                            desc = f"{name} {ch}ch {rate}Hz fpb={fpb} autoconvert={auto}"
+                            try:
+                                self.src_rate, self.src_ch, self.src_fmt = rate, ch, name
+                                self.stream = self.pa.open(
+                                    format=fmt,
+                                    channels=ch,
+                                    rate=rate,
+                                    frames_per_buffer=fpb,
+                                    input=True,
+                                    input_device_index=dev["index"],
+                                    stream_callback=self._callback,
+                                    **kw,
+                                )
+                                log.append("OK: " + desc)
+                                self._write_log(log)
+                                return
+                            except Exception as e:
+                                log.append(f"FALLO {desc}: {e}")
+        path = self._write_log(log)
+        raise RuntimeError(
+            f"{dev['name']} ({dev_rate} Hz, {max_ch} ch): fallaron {len(log) - 1} intentos. "
+            f"Detalle en {path}"
+        )
+
     def _close_stream(self):
         st, self.stream = self.stream, None
         if st is not None:
@@ -154,7 +188,7 @@ class Server:
                 st.close()
             except Exception:
                 pass
- 
+
     def _callback(self, in_data, frame_count, time_info, status):
         c = self.client
         if c is not None:
@@ -186,7 +220,7 @@ class Server:
             except Exception as e:  # nunca romper el callback
                 self.status = f"Error de envio: {e}"
         return (None, self.pyaudio.paContinue)
- 
+
     # ---------- red ----------
     def _net_loop(self):
         while self.running:
@@ -208,19 +242,19 @@ class Server:
                 c = self.client
                 if c and c["addr"] == addr:
                     self._drop_client()
- 
+
     def _check_timeout(self):
         c = self.client
         if c and time.time() - c["last"] > TIMEOUT:
             self._drop_client()
- 
+
     def _drop_client(self):
         with self.lock:
             self.client = None
         self._close_stream()
         if self.running:
             self.status = f"Esperando al celular (puerto {PORT})"
- 
+
     def _hello(self, data, addr):
         try:
             cfg = json.loads(data[5:].decode(errors="ignore").strip() or "{}")
@@ -250,8 +284,8 @@ class Server:
             self.client = new
         self.status = f"Transmitiendo a {addr[0]} ({rate} Hz, {'mono' if ch == 1 else 'estereo'}, {ms} ms)"
         self.sock.sendto(b"OK", addr)
- 
- 
+
+
 def local_ips():
     ips = set()
     try:
@@ -267,22 +301,22 @@ def local_ips():
     except Exception:
         pass
     return sorted(i for i in ips if not i.startswith("127."))
- 
- 
+
+
 def run_gui():
     import tkinter as tk
     from tkinter import ttk
- 
+
     srv = Server()
     root = tk.Tk()
     root.title("AudioLink PC")
     root.geometry("440x250")
     root.resizable(False, False)
     pad = dict(padx=12, pady=5, anchor="w")
- 
+
     ttk.Label(root, text="AudioLink PC", font=("Segoe UI", 14, "bold")).pack(**pad)
     ttk.Label(root, text="IP de esta PC (ponla en el celular):  " + ", ".join(local_ips() or ["?"])).pack(**pad)
- 
+
     ttk.Label(root, text="Audio a transmitir:").pack(**pad)
     try:
         devices = ["(Salida predeterminada)"] + list_loopbacks()
@@ -291,12 +325,12 @@ def run_gui():
     combo = ttk.Combobox(root, values=devices, state="readonly", width=58)
     combo.current(0)
     combo.pack(padx=12, anchor="w")
- 
+
     status = tk.StringVar(value="Detenido")
     ttk.Label(root, textvariable=status, wraplength=410).pack(**pad)
     btn = ttk.Button(root, text="Iniciar")
     btn.pack(**pad)
- 
+
     def toggle():
         if srv.running:
             srv.stop()
@@ -308,24 +342,24 @@ def run_gui():
                 btn.config(text="Detener")
             except Exception as e:
                 status.set(f"No se pudo iniciar: {e}")
- 
+
     def tick():
         if srv.running or srv.status != "Detenido":
             status.set(srv.status)
         root.after(400, tick)
- 
+
     btn.config(command=toggle)
- 
+
     def on_close():
         if srv.running:
             srv.stop()
         root.destroy()
- 
+
     root.protocol("WM_DELETE_WINDOW", on_close)
     toggle()  # arranca solo
     tick()
     root.mainloop()
- 
- 
+
+
 if __name__ == "__main__":
     run_gui()
